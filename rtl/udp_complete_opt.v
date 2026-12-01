@@ -1,3 +1,4 @@
+
 `resetall `timescale 1ns / 1ps `default_nettype none
 
 module udp_complete_opt #(
@@ -21,6 +22,7 @@ module udp_complete_opt #(
   parameter IP_PAYLOAD_FIFO_CHECKSUM = 0,
   // compute ICRC for RoCE packets
   parameter ROCE_ICRC_INSERTER = 1,
+  parameter ROCE_ICRC_PIPES    = 4,
   // ARP and ICMP fixed datapath width (adapted from DATA_WIDTH)
   parameter ARP_ICMP_DATA_WIDTH = 64,
   parameter ARP_ICMP_KEEP_WIDTH = (ARP_ICMP_DATA_WIDTH / 8),
@@ -300,7 +302,7 @@ module udp_complete_opt #(
   wire          icmp_tx_eth_payload_fixed_axis_tvalid;
   wire          icmp_tx_eth_payload_fixed_axis_tready;
   wire          icmp_tx_eth_payload_fixed_axis_tlast;
-  wire          icmp_tx_eth_payload_fixed_axis_tuser;
+  wire [1:0]    icmp_tx_eth_payload_fixed_axis_tuser;
 
   wire          icmp_arp_tx_eth_hdr_valid;
   wire          icmp_arp_tx_eth_hdr_ready;
@@ -440,6 +442,20 @@ module udp_complete_opt #(
   reg [15:0] s_ip_identification_reg = 16'd0;
 
   wire [15:0] s_ip_length_roce = s_ip_length + 16'd4;
+
+  wire m_reg_ip_hdr_valid;
+  wire m_reg_ip_hdr_ready;
+
+  wire [47:0] m_reg_ip_eth_dest_mac;
+  wire [ 5:0] m_reg_ip_dscp;
+  wire [ 1:0] m_reg_ip_ecn;
+  wire [15:0] m_reg_ip_length;
+  wire [15:0] m_reg_ip_identification;
+  wire [ 7:0] m_reg_ip_ttl;
+  wire [ 7:0] m_reg_ip_protocol;
+  wire [15:0] m_reg_ip_hdr_checksum;
+  wire [31:0] m_reg_ip_dest_ip;
+  wire        m_reg_is_roce_packet;
 
   wire m_fifo_ip_hdr_valid;
   wire m_fifo_ip_hdr_ready;
@@ -960,7 +976,7 @@ module udp_complete_opt #(
     .s_eth_payload_axis_tlast ({icmp_tx_eth_payload_fixed_axis_tlast,  arp_tx_eth_payload_fixed_axis_tlast}),
     .s_eth_payload_axis_tid   (0),
     .s_eth_payload_axis_tdest (0),
-    .s_eth_payload_axis_tuser ({icmp_tx_eth_payload_fixed_axis_tuser, arp_tx_eth_payload_fixed_axis_tuser}),
+    .s_eth_payload_axis_tuser ({icmp_tx_eth_payload_fixed_axis_tuser[0], arp_tx_eth_payload_fixed_axis_tuser}),
     // Ethernet frame output
     .m_eth_hdr_valid(icmp_arp_tx_eth_hdr_valid),
     .m_eth_hdr_ready(icmp_arp_tx_eth_hdr_ready),
@@ -1191,25 +1207,25 @@ module udp_complete_opt #(
   always @* begin
     state_next = STATE_IDLE;
 
-    arp_request_valid_next = arp_request_valid_reg && !arp_request_ready;
+    arp_request_valid_next  = arp_request_valid_reg && !arp_request_ready;
     arp_response_ready_next = 1'b0;
-    drop_packet_next = 1'b0;
+    drop_packet_next        = 1'b0;
 
     last_ip_addr_query_next = last_ip_addr_query_reg;
     cached_mac_address_next = cached_mac_address_reg;
 
     s_ip_hdr_ready_next = 1'b0;
 
-    hdr_sum_next = hdr_sum_reg;
+    hdr_sum_next      = hdr_sum_reg;
     hdr_sum_temp_next = hdr_sum_temp_reg;
 
-    outgoing_ip_dscp_next = outgoing_ip_dscp_reg;
-    outgoing_ip_ecn_next = outgoing_ip_ecn_reg;
-    outgoing_ip_length_next = outgoing_ip_length_reg;
-    outgoing_ip_ttl_next = outgoing_ip_ttl_reg;
-    outgoing_ip_protocol_next = outgoing_ip_protocol_reg;
-    outgoing_ip_source_ip_next = outgoing_ip_source_ip_reg;
-    outgoing_ip_dest_ip_next = outgoing_ip_dest_ip_reg;
+    outgoing_ip_dscp_next        = outgoing_ip_dscp_reg;
+    outgoing_ip_ecn_next         = outgoing_ip_ecn_reg;
+    outgoing_ip_length_next      = outgoing_ip_length_reg;
+    outgoing_ip_ttl_next         = outgoing_ip_ttl_reg;
+    outgoing_ip_protocol_next    = outgoing_ip_protocol_reg;
+    outgoing_ip_source_ip_next   = outgoing_ip_source_ip_reg;
+    outgoing_ip_dest_ip_next     = outgoing_ip_dest_ip_reg;
     outgoing_is_roce_packet_next = outgoing_is_roce_packet_reg;
 
     outgoing_ip_hdr_valid_next = outgoing_ip_hdr_valid_reg && !outgoing_ip_hdr_ready;
@@ -1380,18 +1396,19 @@ module udp_complete_opt #(
     end
   end
 
-  localparam HDR_FIFO_DEPTH  = 8;
-
-  axis_fifo #(
-    .DEPTH(HDR_FIFO_DEPTH),
-    .RAM_PIPELINE(1),
-    .DATA_WIDTH(48+6+2+16+16+8+8+16+32+1),
+  axis_register #(
+    .DATA_WIDTH((48+6+2+16+16+8+8+16+32+1)),
     .KEEP_ENABLE(0),
+    .KEEP_WIDTH(1),
+    .LAST_ENABLE(0),
     .ID_ENABLE(0),
+    .ID_WIDTH(1),
     .DEST_ENABLE(0),
+    .DEST_WIDTH(1),
     .USER_ENABLE(0),
-    .LAST_ENABLE(0)
-  ) hdr_fifo (
+    .USER_WIDTH(1),
+    .REG_TYPE(2)
+  ) hdr_axis_register_instance (
     .clk(clk),
     .rst(rst),
     .s_axis_tdata ({
@@ -1409,6 +1426,63 @@ module udp_complete_opt #(
     .s_axis_tkeep (0),
     .s_axis_tvalid(outgoing_ip_hdr_valid_reg),
     .s_axis_tready(outgoing_ip_hdr_ready),
+    .s_axis_tlast (0),
+    .s_axis_tuser (0),
+    .s_axis_tid   (0),
+    .s_axis_tdest (0),
+
+    // AXI output
+    .m_axis_tdata ({
+    m_reg_ip_eth_dest_mac,
+    m_reg_ip_dscp,
+    m_reg_ip_ecn,
+    m_reg_ip_length,
+    m_reg_ip_identification,
+    m_reg_ip_ttl,
+    m_reg_ip_protocol,
+    m_reg_ip_hdr_checksum,
+    m_reg_ip_dest_ip,
+    m_reg_is_roce_packet
+    }),
+    .m_axis_tkeep (),
+    .m_axis_tvalid(m_reg_ip_hdr_valid),
+    .m_axis_tready(m_reg_ip_hdr_ready),
+    .m_axis_tlast (),
+    .m_axis_tuser (),
+    .m_axis_tid   (),
+    .m_axis_tdest ()
+  );
+
+  localparam HDR_FIFO_DEPTH  = 8;
+
+  axis_fifo #(
+    .DEPTH(HDR_FIFO_DEPTH),
+    .RAM_PIPELINE(1),
+    //.RAM_PIPELINE(0),
+    .DATA_WIDTH(48+6+2+16+16+8+8+16+32+1),
+    .KEEP_ENABLE(0),
+    .ID_ENABLE(0),
+    .DEST_ENABLE(0),
+    .USER_ENABLE(0),
+    .LAST_ENABLE(0)
+  ) hdr_fifo (
+    .clk(clk),
+    .rst(rst),
+    .s_axis_tdata ({
+    m_reg_ip_eth_dest_mac,
+    m_reg_ip_dscp,
+    m_reg_ip_ecn,
+    m_reg_ip_length,
+    m_reg_ip_identification,
+    m_reg_ip_ttl,
+    m_reg_ip_protocol,
+    m_reg_ip_hdr_checksum,
+    m_reg_ip_dest_ip,
+    m_reg_is_roce_packet
+    }),
+    .s_axis_tkeep (0),
+    .s_axis_tvalid(m_reg_ip_hdr_valid),
+    .s_axis_tready(m_reg_ip_hdr_ready),
     .s_axis_tlast (0),
     .s_axis_tuser (0),
     .s_axis_tid   (0),
@@ -1608,9 +1682,9 @@ module udp_complete_opt #(
         .KEEP_WIDTH            (KEEP_WIDTH),
         .CRC_COMP_TYPE         (1),
         .ENABLE_TIMING_OPT_REGS(ENABLE_TIMING_OPT_REGS),
-        .N_PIPE                (6)
+        .N_PIPE                (ROCE_ICRC_PIPES)
       ) eth_icrc_insert_instance (
-        
+
         .clk(clk),
         .rst(rst),
 
