@@ -426,8 +426,13 @@ module udp_complete_opt #(
   reg [47:0] outgoing_eth_dest_mac_reg = 48'h000000000000, outgoing_eth_dest_mac_next;
   wire outgoing_ip_payload_axis_tready;
 
-  reg [19:0] hdr_sum_temp_reg = 20'd0, hdr_sum_temp_next;
-  reg [19:0] hdr_sum_reg = 20'd0, hdr_sum_next;
+  reg [19:0] hdr_sum_temp_reg, hdr_sum_temp_next;
+  // IP header sum: three partial sums registered in STATE_IDLE, added in the next state
+  reg [17:0] hdr_sum_a_reg, hdr_sum_a_next;
+  reg [17:0] hdr_sum_b_reg, hdr_sum_b_next;
+  reg [17:0] hdr_sum_c_reg, hdr_sum_c_next;
+  reg [19:0] hdr_sum_next;
+  wire [19:0] hdr_sum_parts = hdr_sum_a_reg + hdr_sum_b_reg + hdr_sum_c_reg;
 
 
   reg [31:0] last_ip_addr_query_reg, last_ip_addr_query_next;
@@ -1216,7 +1221,10 @@ module udp_complete_opt #(
 
     s_ip_hdr_ready_next = 1'b0;
 
-    hdr_sum_next      = hdr_sum_reg;
+    hdr_sum_a_next    = hdr_sum_a_reg;
+    hdr_sum_b_next    = hdr_sum_b_reg;
+    hdr_sum_c_next    = hdr_sum_c_reg;
+    hdr_sum_next      = hdr_sum_parts;
     hdr_sum_temp_next = hdr_sum_temp_reg;
 
     outgoing_ip_dscp_next        = outgoing_ip_dscp_reg;
@@ -1243,27 +1251,19 @@ module udp_complete_opt #(
           outgoing_ip_source_ip_next = s_ip_source_ip;
           outgoing_ip_dest_ip_next = s_ip_dest_ip;
           outgoing_is_roce_packet_next = s_is_roce_packet;
-          if (s_is_roce_packet) begin
-            hdr_sum_next = {4'd4, 4'd5, s_ip_dscp, s_ip_ecn} +
-            s_ip_length_roce +
-            s_ip_identification_reg +
-            {3'b010, 13'd0} +
-            {s_ip_ttl, s_ip_protocol} +
-            s_ip_source_ip[31:16] +
-            s_ip_source_ip[15: 0] +
-            s_ip_dest_ip[31:16] +
-            s_ip_dest_ip[15: 0];
-          end else begin
-            hdr_sum_next = {4'd4, 4'd5, s_ip_dscp, s_ip_ecn} +
-            s_ip_length +
-            s_ip_identification_reg +
-            {3'b010, 13'd0} +
-            {s_ip_ttl, s_ip_protocol} +
-            s_ip_source_ip[31:16] +
-            s_ip_source_ip[15: 0] +
-            s_ip_dest_ip[31:16] +
-            s_ip_dest_ip[15: 0];
-          end
+          // IP header sum as three registered partial sums of 3 operands each
+          // (one 3-input adder level), added together in the next state
+          hdr_sum_a_next = {4'd4, 4'd5, s_ip_dscp, s_ip_ecn} +
+                           (s_is_roce_packet ? s_ip_length_roce : s_ip_length) +
+                           s_ip_identification_reg;
+          hdr_sum_b_next = {3'b010, 13'd0} +
+                           {s_ip_ttl, s_ip_protocol} +
+                           s_ip_source_ip[31:16];
+          hdr_sum_c_next = s_ip_source_ip[15: 0] +
+                           s_ip_dest_ip[31:16] +
+                           s_ip_dest_ip[15: 0];
+          // full sum, only used directly when HEADER_CHECKSUM_PIPELINED = 0
+          hdr_sum_next = hdr_sum_a_next + hdr_sum_b_next + hdr_sum_c_next;
           if (s_ip_dest_ip == last_ip_addr_query_reg) begin
             outgoing_eth_dest_mac_next = cached_mac_address_reg;
             if (HEADER_CHECKSUM_PIPELINED) begin
@@ -1287,7 +1287,7 @@ module udp_complete_opt #(
         end
       end
       STATE_ARP_QUERY: begin
-        hdr_sum_temp_next = hdr_sum_reg[15:0] + hdr_sum_reg[19:16];
+        hdr_sum_temp_next = hdr_sum_parts[15:0] + hdr_sum_parts[19:16];
         hdr_sum_temp_next = hdr_sum_temp_next[15:0] + hdr_sum_temp_next[16];
 
         arp_response_ready_next = 1'b1;
@@ -1312,7 +1312,7 @@ module udp_complete_opt #(
         end
       end
       STATE_COMPUTE_CHECKSUM: begin
-        hdr_sum_temp_next = hdr_sum_reg[15:0] + hdr_sum_reg[19:16];
+        hdr_sum_temp_next = hdr_sum_parts[15:0] + hdr_sum_parts[19:16];
         hdr_sum_temp_next = hdr_sum_temp_next[15:0] + hdr_sum_temp_next[16];
 
         s_ip_hdr_ready_next = 1'b1;
@@ -1388,7 +1388,9 @@ module udp_complete_opt #(
 
       outgoing_ip_hdr_valid_reg   <= outgoing_ip_hdr_valid_next;
 
-      hdr_sum_reg                 <= hdr_sum_next;
+      hdr_sum_a_reg               <= hdr_sum_a_next;
+      hdr_sum_b_reg               <= hdr_sum_b_next;
+      hdr_sum_c_reg               <= hdr_sum_c_next;
       hdr_sum_temp_reg            <= hdr_sum_temp_next;
 
       outgoing_eth_dest_mac_reg   <= outgoing_eth_dest_mac_next;

@@ -215,8 +215,12 @@ module icmp_echo_reply #(
     wire outgoing_ip_hdr_ready;
     wire outgoing_ip_payload_axis_tready;
 
-    reg [19:0] hdr_sum_temp_reg = 20'd0, hdr_sum_temp_next;
-    reg [19:0] hdr_sum_reg = 20'd0, hdr_sum_next;
+    reg [19:0] hdr_sum_temp_reg, hdr_sum_temp_next;
+    // IP header sum: two partial sums registered in STATE_IDLE, added in the next state
+    reg [17:0] hdr_sum_a_reg, hdr_sum_a_next;
+    reg [17:0] hdr_sum_b_reg, hdr_sum_b_next;
+    reg [19:0] hdr_sum_next;
+    wire [19:0] hdr_sum_parts = hdr_sum_a_reg + hdr_sum_b_reg;
 
     // ICMP Echo Reply when ICMP Echo Request and dest IP equal local IP
     wire match_cond = (rx_icmp_type == 8'h08) & (rx_icmp_code == 8'h00) & (rx_icmp_ip_dest_ip == local_ip);
@@ -414,7 +418,9 @@ module icmp_echo_reply #(
 
         tx_post_checksum_icmp_hdr_ready_next = 1'b0;
 
-        hdr_sum_next = hdr_sum_reg;
+        hdr_sum_a_next = hdr_sum_a_reg;
+        hdr_sum_b_next = hdr_sum_b_reg;
+        hdr_sum_next = hdr_sum_parts;
         hdr_sum_temp_next = hdr_sum_temp_reg;
 
         outgoing_eth_dest_mac_next = outgoing_eth_dest_mac_reg;
@@ -443,15 +449,16 @@ module icmp_echo_reply #(
                         outgoing_icmp_code_next         = tx_post_checksum_icmp_code;
                         outgoing_icmp_checksum_next     = tx_post_checksum_icmp_checksum;
                         outgoing_icmp_roh_next          = tx_post_checksum_icmp_roh;
-                        hdr_sum_next = {4'd4, 4'd5, 6'd0, 2'b00} +
-                        tx_post_checksum_icmp_ip_length +
-                        16'd0 +
-                        {3'b010, 13'd0} +
-                        {8'h40, 8'h01} +
-                        tx_post_checksum_icmp_ip_source_ip[31:16] +
-                        tx_post_checksum_icmp_ip_source_ip[15: 0] +
-                        tx_post_checksum_icmp_ip_dest_ip[31:16] +
-                        tx_post_checksum_icmp_ip_dest_ip[15: 0];
+                        // constant fields: version/IHL/DSCP/ECN 16'h4500, identification 16'd0,
+                        // flags 16'h4000, TTL 64 / protocol ICMP 16'h4001
+                        hdr_sum_a_next = ({4'd4, 4'd5, 6'd0, 2'b00} + 16'd0 + {3'b010, 13'd0} + {8'h40, 8'h01}) +
+                                         tx_post_checksum_icmp_ip_length +
+                                         tx_post_checksum_icmp_ip_source_ip[31:16];
+                        hdr_sum_b_next = tx_post_checksum_icmp_ip_source_ip[15: 0] +
+                                         tx_post_checksum_icmp_ip_dest_ip[31:16] +
+                                         tx_post_checksum_icmp_ip_dest_ip[15: 0];
+                        // full sum, only used directly when IP_HDR_CHECKSUM_PIPELINED = 0
+                        hdr_sum_next = hdr_sum_a_next + hdr_sum_b_next;
                         if (IP_HDR_CHECKSUM_PIPELINED) begin
                             state_next = STATE_COMPUTE_CHECKSUM;
                         end else begin
@@ -480,7 +487,7 @@ module icmp_echo_reply #(
                 end
             end
             STATE_COMPUTE_CHECKSUM: begin
-                hdr_sum_temp_next = hdr_sum_reg[15:0] + hdr_sum_reg[19:16];
+                hdr_sum_temp_next = hdr_sum_parts[15:0] + hdr_sum_parts[19:16];
                 hdr_sum_temp_next = hdr_sum_temp_next[15:0] + hdr_sum_temp_next[16];
 
                 tx_post_checksum_icmp_hdr_ready_next = 1'b1;
@@ -536,7 +543,8 @@ module icmp_echo_reply #(
 
             outgoing_ip_hdr_valid_reg <= outgoing_ip_hdr_valid_next;
 
-            hdr_sum_reg      <= hdr_sum_next;
+            hdr_sum_a_reg    <= hdr_sum_a_next;
+            hdr_sum_b_reg    <= hdr_sum_b_next;
             hdr_sum_temp_reg <= hdr_sum_temp_next;
 
         end
